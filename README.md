@@ -3,6 +3,7 @@
 ## Targets & Specifications
 
 * **Alert Delay:** Under 1 second
+* **Dataset Naming:** Filename prefixes indicate team member initials (`ss`, `rm`, `nfs`) to ensure global uniqueness.
 * **Detection Classes:** 
   * Door
   * Stairs
