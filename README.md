@@ -11,11 +11,11 @@
   * Chair
   * Table
   * Bed
-  * Sofa
   * Cabinet
   * Floor clutter
 * **Future Iterations:** 
   * Glass Door
+  * Sofa
   * Person
   * Pet
 ## Feature Priority
