@@ -5,7 +5,6 @@
 * **Alert Delay:** Under 1 second
 * **Detection Classes:** 
   * Door
-  * Glass door
   * Stairs
   * Step-down
   * Chair
@@ -13,10 +12,11 @@
   * Bed
   * Sofa
   * Cabinet
+  * Floor clutter
+* **Future Iterations:** 
+  * Glass Door
   * Person
   * Pet
-  * Floor clutter
-
 ## Feature Priority
 1. Home navigation first
 2. Reading assistant second
