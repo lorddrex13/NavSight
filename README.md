@@ -3,20 +3,21 @@
 ## Targets & Specifications
 
 * **Alert Delay:** Under 1 second
+* **Dataset Naming:** Filename prefixes indicate team member initials (`ss`, `rm`, `nfs`) to ensure global uniqueness.
 * **Detection Classes:** 
   * Door
-  * Glass door
   * Stairs
   * Step-down
   * Chair
   * Table
   * Bed
-  * Sofa
   * Cabinet
+  * Floor clutter
+* **Future Iterations:** 
+  * Glass Door
+  * Sofa
   * Person
   * Pet
-  * Floor clutter
-
 ## Feature Priority
 1. Home navigation first
 2. Reading assistant second
