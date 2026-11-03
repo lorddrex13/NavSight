@@ -12,10 +12,12 @@
   * Table
   * Bed
   * Cabinet
+  * Sofa
+  * Bag
+  * Laptop/Computer
   * Floor clutter
 * **Future Iterations:** 
   * Glass Door
-  * Sofa
   * Person
   * Pet
 ## Feature Priority
