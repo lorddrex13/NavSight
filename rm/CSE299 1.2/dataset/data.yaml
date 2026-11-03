@@ -1,0 +1,26 @@
+- line: 1
+  content: "path: /content/dataset"
+- line: 2
+  content: "train: train/images"
+- line: 3
+  content: "val: val/images"
+- line: 4
+  content: "# Classes"
+- line: 5
+  content: "names:"
+- line: 6
+  content: "0: Bed"
+- line: 7
+  content: "1: Table"
+- line: 8
+  content: "2: Chair"
+- line: 9
+  content: "3: Door"
+- line: 10
+  content: "4: Bag"
+- line: 11
+  content: "5: Laptop/Computer"
+- line: 12
+  content: "6: Stairs"
+- line: 13
+  content: "7: Sofa"
