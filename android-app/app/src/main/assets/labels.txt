@@ -1,0 +1,8 @@
+door (open)
+stairs
+chair
+table
+bed
+cabinet
+floor_clutter
+Door (close)

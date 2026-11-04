@@ -30,6 +30,10 @@ android {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
     }
+    // day2
+    androidResources {
+        noCompress += "tflite"
+    }
 }
 
 dependencies {
@@ -46,4 +50,6 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
     implementation("androidx.camera:camera-view:$cameraxVersion")
+    // day2
+    implementation("com.google.ai.edge.litert:litert:2.1.5")
 }
