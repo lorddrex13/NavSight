@@ -29,7 +29,7 @@ class MainActivity : AppCompatActivity() {
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private var tts: TextToSpeech? = null
     private var ttsReady = false
-    private var isBangla = false          // which language the alerts are spoken in
+    private var isBangla = true        // which language the alerts are spoken in
 
     // Lowest score needed before the app SPEAKS about a class (the screen shows everything >= 0.25).
     // Weak classes from training are strict or silent.
@@ -51,7 +51,60 @@ class MainActivity : AppCompatActivity() {
         "chair" to "চেয়ার", "cabinet" to "আলমারি", "table" to "টেবিল", "bed" to "বিছানা"
     )
     private val lastSpoken = HashMap<String, Long>()
+    // ---------- Calibrated Step counting ----------
+    private val strideM = 0.456f     // your measured stride length
+    private val focalN = 0.866f      // your calculated camera factor (rounded nicely)
+    private val maxItems = 3
+    private var lastAny = 0L
 
+    // Your accurate home measurements (using full height for chairs since bounding boxes cover top-to-bottom)
+    private val realHeightM = mapOf(
+        "door (open)" to 2.08f,
+        "Door (close)" to 2.08f,
+        "stairs" to 2.1f,
+        "cabinet" to 1.8f,        // (Keep estimate or update if measured)
+        "chair" to 0.89f,         // Use full height (0.89f) because YOLO detects the whole object height
+        "table" to 0.76f,
+        "bed" to 0.45f
+    )
+    private fun dirOf(d: Detection): Int {
+        val cx = (d.box.left + d.box.right) / 2
+        return when { cx < 0.33f -> 0; cx > 0.66f -> 2; else -> 1 }   // 0 left, 1 ahead, 2 right
+    }
+    // Steps to the object. null = cannot estimate, 0 = "very close" (box is cut off by the frame edge).
+    private fun stepsTo(d: Detection): Int? {
+        val realH = realHeightM[d.label] ?: return null
+        val hN = d.box.bottom - d.box.top                       // box height, 0..1 of the frame
+        if (hN < 0.03f) return null
+        if (d.box.top <= 0.01f || d.box.bottom >= 0.99f) return 0
+        val metres = focalN * realH / hN
+        Log.d("NavSight", "steps ${d.label} hN=$hN metres=$metres")   // used for calibration
+        return maxOf(1, Math.round(metres / strideM))
+    }
+    private fun bnDigits(n: Int): String =
+        n.toString().map { '০' + (it - '0') }.joinToString("")
+    private fun describe(d: Detection, bangla: Boolean): String {
+        val dir = dirOf(d)
+        val steps = stepsTo(d)
+        return if (bangla) {
+            val where = listOf("বাম দিকে", "সামনে", "ডান দিকে")[dir]
+            val dist = when {
+                steps == null -> ""
+                steps == 0 -> " কাছে"
+                else -> " ${bnDigits(steps)} পা দূরে"
+            }
+            "$where$dist ${bn[d.label]} আছে"
+        } else {
+            val where = listOf("to your left", "ahead", "to your right")[dir]
+            val name = en[d.label]
+            when {
+                steps == null -> "$name $where"
+                steps == 0 -> "$name very close, $where"
+                steps == 1 -> "$name 1 step $where"
+                else -> "$name $steps steps $where"
+            }
+        }
+    }
     private val cameraPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) startCamera()
@@ -70,11 +123,9 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<Button>(R.id.btnBangla).setOnClickListener {
             isBangla = true
-            speak("সামনে দরজা আছে", Locale.forLanguageTag("bn-BD"))
         }
         findViewById<Button>(R.id.btnEnglish).setOnClickListener {
             isBangla = false
-            speak("Door ahead", Locale.US)
         }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
@@ -101,25 +152,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun maybeSpeak(dets: List<Detection>) {
-        val top = dets.minByOrNull {
-            priority.indexOf(it.label).let { i -> if (i < 0) 99 else i }
-        } ?: return
-        val cx = (top.box.left + top.box.right) / 2
-        val dir = when { cx < 0.33f -> 0; cx > 0.66f -> 2; else -> 1 }   // 0 left, 1 ahead, 2 right
-        val key = "${top.label}-$dir"
+        // one entry per (class, direction), most urgent first
+        val picked = dets
+            .sortedBy { priority.indexOf(it.label).let { i -> if (i < 0) 99 else i } }
+            .distinctBy { "${it.label}-${dirOf(it)}" }
+            .take(maxItems)
+        if (picked.isEmpty()) return
+
         val now = SystemClock.elapsedRealtime()
-        if (now - (lastSpoken[key] ?: 0L) < 3000) return                 // same warning at most every 3 s
+        val key = picked.joinToString("|") { "${it.label}-${dirOf(it)}" }
+        if (now - lastAny < 2000) return                          // at least 2 s between any two messages
+        if (now - (lastSpoken[key] ?: 0L) < 3000) return          // same message at most every 3 s
+        lastAny = now
         lastSpoken[key] = now
 
-        if (isBangla) {
-            val where = listOf("বাম দিকে", "সামনে", "ডান দিকে")[dir]
-            speak("$where ${bn[top.label]} আছে", Locale.forLanguageTag("bn-BD"))
-        } else {
-            val where = listOf("on your left", "ahead", "on your right")[dir]
-            speak("${en[top.label]} $where", Locale.US)
-        }
+        val bangla = isBangla            // if you changed to isEnglish, write: val bangla = !isEnglish
+        val text = picked.joinToString(", ") { describe(it, bangla) }
+        speak(text, if (bangla) Locale.forLanguageTag("bn-BD") else Locale.US)
     }
-
     private fun startCamera() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
