@@ -1,12 +1,25 @@
 package com.nightowls.navsight
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import android.widget.Button
 import android.widget.Toast
@@ -19,97 +32,121 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import kotlin.concurrent.thread
+import kotlin.math.abs
+import kotlin.math.asin
+import kotlin.math.atan
+import kotlin.math.sqrt
+import kotlin.math.tan
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private lateinit var previewView: PreviewView
     private lateinit var overlay: OverlayView
     private lateinit var detector: Detector
     private val analysisExecutor = Executors.newSingleThreadExecutor()
+    private val handler = Handler(Looper.getMainLooper())
     private var tts: TextToSpeech? = null
     private var ttsReady = false
-    private var isBangla = true        // which language the alerts are spoken in
+    private var isBangla = true           // language of all spoken alerts (set by the user's voice answer)
+    private val bnLocale: Locale = Locale.forLanguageTag("bn-BD")
 
+    // ---------- Voice start-up (language, then type of help) ----------
+    private enum class Stage { LANGUAGE, HELP, DONE }
+
+    private var stage = Stage.LANGUAGE
+    private var tries = 0                     // failed attempts at the current question
+
+    // Main listening engine: offline sherpa-onnx models (Bangla and English)
+    private lateinit var voice: OfflineVoice
+    private val ready = mutableSetOf<Lang>()     // models that loaded
+    private val failed = mutableSetOf<Lang>()    // models that could not load
+    private var waitMs = 0                       // how long we have waited for a model to finish loading
+
+    // Fallback: the phone's own recogniser (English only, needs the phone's speech service)
+    private var recognizer: SpeechRecognizer? = null
+    private val phoneOk by lazy { SpeechRecognizer.isRecognitionAvailable(this) }
+
+    private val pending = ConcurrentHashMap<String, () -> Unit>()   // what to do when a prompt finishes speaking
+    private var permsReady = false
+    private var onboardingStarted = false
+    private var navStarted = false
+
+    // ---------- Reading mode state ----------
+    private var ocr: OcrEngine? = null
+    private var reading = false          // true from the moment reading starts
+
+    private val showHeard = true              // shows a small "Heard: ..." message while testing. Set to false for the final demo.
+    private val listenDelayMs = 800L          // pause after a question ends, before the microphone opens
+    private var listenStartedAt = 0L
+    private var techRetries = 0               // technical microphone failures at the current question
+
+    // Words that count as answer 1 or 2, in Bangla and English. The Bangla model writes words, never digits.
+    // BanglaText.prep() makes the letters comparable.
+    private val oneWords = BanglaText.prep("1", "one", "won", "first", "১", "এক", "একটি", "একটা", "প্রথম", "ওয়ান")
+    private val twoWords = BanglaText.prep("2", "two", "to", "too", "second", "২", "দুই", "দুটি", "দুটো", "দুইটি", "দুইটা", "দ্বিতীয়", "টু", "দু")
+    private val banglaWords = BanglaText.prep("bangla", "bengali", "bangali", "bangala", "বাংলা", "বাঙলা", "বাংলায়", "বাংলাতে", "বাঙালি")
+    private val englishWords = BanglaText.prep("english", "inglish", "ইংরেজি", "ইংরেজী", "ইংরাজি", "ইংলিশ", "ইংরেজিতে", "ইংলিশে")
+    private val readingWords = BanglaText.prep("reading", "read", "পড়া", "পড়ার", "পড়", "পড়তে", "পড়ে", "পরা", "পরার", "রিডিং", "রিড")
+    private val navWords = BanglaText.prep("navigation", "navigate", "path", "পথ", "পথে", "নেভিগেশন", "নেভিগেট", "খুঁজতে", "খুঁজে", "খুঁজি", "খোঁজা")
+
+    // ---------- Detection alerts ----------
     // Lowest score needed before the app SPEAKS about a class (the screen shows everything >= 0.25).
-    // Weak classes from training are strict or silent.
     private val minScore = mapOf(
-        "stairs" to 0.35f, "door (open)" to 0.40f, "Door (close)" to 0.40f,
+        "stairs" to 0.35f, "door (open)" to 0.40f, "door (close)" to 0.40f,
         "cabinet" to 0.45f, "chair" to 0.45f,
         "table" to 0.60f, "bed" to 0.60f,
         "floor_clutter" to 1.01f          // 1.01 = never speak (model too weak for now)
     )
     // Most urgent first
-    private val priority = listOf("stairs", "Door (close)", "door (open)", "chair", "cabinet", "table", "bed")
+    private val priority = listOf("stairs", "door (close)", "door (open)", "chair", "cabinet", "table", "bed")
 
     private val en = mapOf(
-        "stairs" to "stairs", "door (open)" to "open door", "Door (close)" to "closed door",
+        "stairs" to "stairs", "door (open)" to "open door", "door (close)" to "closed door",
         "chair" to "chair", "cabinet" to "cabinet", "table" to "table", "bed" to "bed"
     )
     private val bn = mapOf(
-        "stairs" to "সিঁড়ি", "door (open)" to "খোলা দরজা", "Door (close)" to "বন্ধ দরজা",
+        "stairs" to "সিঁড়ি", "door (open)" to "খোলা দরজা", "door (close)" to "বন্ধ দরজা",
         "chair" to "চেয়ার", "cabinet" to "আলমারি", "table" to "টেবিল", "bed" to "বিছানা"
     )
     private val lastSpoken = HashMap<String, Long>()
-    // ---------- Calibrated Step counting ----------
-    private val strideM = 0.456f     // your measured stride length
-    private val focalN = 0.866f      // your calculated camera factor (rounded nicely)
-    private val maxItems = 3
-    private var lastAny = 0L
 
-    // Your accurate home measurements (using full height for chairs since bounding boxes cover top-to-bottom)
+    // ---------- Step counting ----------
+    private val strideM = 0.45675f     // length of one step in metres; calibrate
+    private val focalN = 0.86597118122f      // camera focal length in frame heights; calibrate
+    private val camHeightM = 1.2f      // height of the phone camera above the floor (m): MEASURE THIS
+    private val maxItems = 3           // how many objects one message announces (1 = only the most urgent)
+    private var lastAny = 0L           // time of the last spoken alert
+
+    // Rough real heights in metres. Used only when the bottom of an object is cut off by the frame.
     private val realHeightM = mapOf(
-        "door (open)" to 2.08f,
-        "Door (close)" to 2.08f,
-        "stairs" to 2.1f,
-        "cabinet" to 1.8f,        // (Keep estimate or update if measured)
-        "chair" to 0.89f,         // Use full height (0.89f) because YOLO detects the whole object height
-        "table" to 0.76f,
-        "bed" to 0.45f
+        "door (open)" to 2.08f, "door (close)" to 2.08f, "stairs" to 2.1f,
+        "cabinet" to 1.8f, "chair" to 0.89f, "table" to 0.76f, "bed" to 0.45f
     )
-    private fun dirOf(d: Detection): Int {
-        val cx = (d.box.left + d.box.right) / 2
-        return when { cx < 0.33f -> 0; cx > 0.66f -> 2; else -> 1 }   // 0 left, 1 ahead, 2 right
-    }
-    // Steps to the object. null = cannot estimate, 0 = "very close" (box is cut off by the frame edge).
-    private fun stepsTo(d: Detection): Int? {
-        val realH = realHeightM[d.label] ?: return null
-        val hN = d.box.bottom - d.box.top                       // box height, 0..1 of the frame
-        if (hN < 0.03f) return null
-        if (d.box.top <= 0.01f || d.box.bottom >= 0.99f) return 0
-        val metres = focalN * realH / hN
-        Log.d("NavSight", "steps ${d.label} hN=$hN metres=$metres")   // used for calibration
-        return maxOf(1, Math.round(metres / strideM))
-    }
-    private fun bnDigits(n: Int): String =
-        n.toString().map { '০' + (it - '0') }.joinToString("")
-    private fun describe(d: Detection, bangla: Boolean): String {
-        val dir = dirOf(d)
-        val steps = stepsTo(d)
-        return if (bangla) {
-            val where = listOf("বাম দিকে", "সামনে", "ডান দিকে")[dir]
-            val dist = when {
-                steps == null -> ""
-                steps == 0 -> " কাছে"
-                else -> " ${bnDigits(steps)} পা দূরে"
-            }
-            "$where$dist ${bn[d.label]} আছে"
-        } else {
-            val where = listOf("to your left", "ahead", "to your right")[dir]
-            val name = en[d.label]
-            when {
-                steps == null -> "$name $where"
-                steps == 0 -> "$name very close, $where"
-                steps == 1 -> "$name 1 step $where"
-                else -> "$name $steps steps $where"
-            }
+
+    // Phone tilt, from the gravity sensor
+    private lateinit var sensorManager: SensorManager
+    @Volatile private var pitchRad = 0f      // camera tilt below the horizon (+ = looking down)
+    private var pitchReady = false
+
+    // ---------- Permissions ----------
+    private val permissionsLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            permsReady = true
+            tryStartOnboarding()
         }
-    }
+
     private val cameraPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) startCamera()
         }
 
+    private fun hasPermission(p: String) =
+        ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
+
+    // ---------- Life cycle ----------
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -117,27 +154,58 @@ class MainActivity : AppCompatActivity() {
         previewView.scaleType = PreviewView.ScaleType.FIT_CENTER   // so the boxes line up
         overlay = findViewById(R.id.overlay)
         detector = Detector(this)
+        detector.labels.filter { it !in en }.forEach {
+            Log.w("NavSight", "Label '$it' has no entry in en/bn: it will be shown but never spoken")
+        }
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+
+        // Load the offline models in the background (a few seconds). English first: it is smaller.
+        voice = OfflineVoice(applicationContext)
+        voice.load(listOf(Lang.ENGLISH, Lang.BANGLA)) { lang, ok ->
+            if (ok) ready.add(lang) else failed.add(lang)
+            Log.d("NavSight", "Offline $lang model ready=$ok")
+        }
 
         tts = TextToSpeech(this) { status ->
             ttsReady = (status == TextToSpeech.SUCCESS)
-        }
-        findViewById<Button>(R.id.btnBangla).setOnClickListener {
-            isBangla = true
-        }
-        findViewById<Button>(R.id.btnEnglish).setOnClickListener {
-            isBangla = false
+            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) {
+                    val id = utteranceId ?: return
+                    val next = pending.remove(id) ?: return
+                    runOnUiThread { next() }
+                }
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    val id = utteranceId ?: return
+                    val next = pending.remove(id) ?: return
+                    runOnUiThread { next() }
+                }
+            })
+            tryStartOnboarding()
         }
 
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
-            == PackageManager.PERMISSION_GRANTED
-        ) {
-            startCamera()
+        // The buttons stay as a backup: they pick the language by touch and start navigation.
+        findViewById<Button>(R.id.btnBangla).setOnClickListener { chooseByButton(true) }
+        findViewById<Button>(R.id.btnEnglish).setOnClickListener { chooseByButton(false) }
+
+        // Ask for camera and microphone together, once, at the start
+        val missing = listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+            .filter { !hasPermission(it) }
+        if (missing.isEmpty()) {
+            permsReady = true
+            tryStartOnboarding()
         } else {
-            cameraPermission.launch(Manifest.permission.CAMERA)
+            permissionsLauncher.launch(missing.toTypedArray())
         }
+
+        // Launch-time OCR self-test stays disabled so it does not slow startup or voice model loading
+        if (ocrSelfTest) runOcrSelfTest()
     }
 
-    private fun speak(text: String, locale: Locale) {
+    // ---------- Speech output ----------
+    // onDone (optional) runs after the whole sentence has been spoken.
+    private fun speak(text: String, locale: Locale, onDone: (() -> Unit)? = null) {
         val engine = tts
         if (engine == null || !ttsReady) {
             Toast.makeText(this, "Speech is not ready yet", Toast.LENGTH_SHORT).show()
@@ -146,14 +214,423 @@ class MainActivity : AppCompatActivity() {
         val result = engine.setLanguage(locale)
         if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
             Toast.makeText(this, "Voice not installed for $locale", Toast.LENGTH_LONG).show()
+            onDone?.invoke()          // keep the flow moving even without a voice
             return
         }
-        engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "navsight")
+        val id = if (onDone != null) "cb-${System.nanoTime()}" else "navsight"
+        if (onDone != null) pending[id] = onDone
+        engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+    }
+
+    // ---------- Voice start-up flow ----------
+    private fun tryStartOnboarding() {
+        if (onboardingStarted || !ttsReady || !permsReady) return
+        onboardingStarted = true
+        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            Toast.makeText(this, "Microphone permission is needed. Use the language buttons.", Toast.LENGTH_LONG).show()
+            speak("Voice input is not available. Please use the buttons.", Locale.US)
+            return
+        }
+        askLanguage()
+    }
+
+    private fun askLanguage(prefix: String = "") {
+        stage = Stage.LANGUAGE
+        techRetries = 0
+        waitMs = 0
+        val text = prefix + "Welcome User, what is your preferred language? 1. Bangla or 2. English."
+        speak(text, Locale.US) { listenAfterPrompt() }
+    }
+
+    private fun askHelp(prefix: String = "") {
+        stage = Stage.HELP
+        techRetries = 0
+        waitMs = 0
+        val loc = if (isBangla) bnLocale else Locale.US
+        val q = if (isBangla)
+            "আপনার কী ধরনের সাহায্য প্রয়োজন? ১. পড়ার ক্ষেত্রে সাহায্য অথবা ২. পথ খুঁজতে সাহায্য?"
+        else
+            "What help do you need? 1. Reading assistance or 2. Navigation assistance?"
+        speak(prefix + q, loc) { listenAfterPrompt() }
+    }
+
+    // Open the microphone a moment AFTER the question has finished, so the phone does not hear the end
+    // of its own voice.
+    private fun listenAfterPrompt() {
+        handler.postDelayed({ listenNow() }, listenDelayMs)
+    }
+
+    // Decides which engine listens now:
+    //  1. the offline models (the language question uses both Bangla and English at once)
+    //  2. on the third try, the phone's own recogniser as a second opinion (English only)
+    //  3. if a model is still loading, wait for it (up to 10 s)
+    //  4. if the offline models could not load, the phone's own recogniser
+    //  5. otherwise ask the person to use the buttons
+    private fun listenNow() {
+        if (stage == Stage.DONE) return
+
+        val wanted: List<Lang> = when {
+            stage == Stage.LANGUAGE -> listOf(Lang.BANGLA, Lang.ENGLISH)
+            isBangla -> listOf(Lang.BANGLA)
+            else -> listOf(Lang.ENGLISH)
+        }
+        val usable = wanted.filter { it in ready }
+        val stillLoading = wanted.any { it !in ready && it !in failed }
+        val phoneCanHelp = phoneOk && (stage == Stage.LANGUAGE || !isBangla)
+        val phoneTurn = tries == 2 && phoneCanHelp
+
+        when {
+            usable.isNotEmpty() && !phoneTurn -> { waitMs = 0; listenOffline(usable) }
+            phoneTurn -> listenPhone()
+            usable.isEmpty() && stillLoading && waitMs < 10_000 -> {
+                waitMs += 300
+                handler.postDelayed({ listenNow() }, 300)
+            }
+            phoneCanHelp -> listenPhone()
+            else -> noVoice()
+        }
+    }
+
+    private fun listenOffline(langs: List<Lang>) {
+        listenStartedAt = SystemClock.elapsedRealtime()
+        voice.listen(
+            langs,
+            onResult = { texts -> handleHeard(texts, strict = true) },
+            onFail = {
+                Log.w("NavSight", "Microphone could not start")
+                if (techRetries < 3) {
+                    techRetries++
+                    handler.postDelayed({ listenNow() }, 600)
+                } else {
+                    handleHeard(emptyList(), strict = true)
+                }
+            }
+        )
+    }
+
+    private fun noVoice() {
+        Log.w("NavSight", "No speech recogniser is available for this question")
+        val inBangla = (stage == Stage.HELP && isBangla)
+        stage = Stage.DONE
+        if (inBangla) speak("দুঃখিত, ভয়েস ইনপুট চালু করা যায়নি। অনুগ্রহ করে বোতাম চাপুন।", bnLocale)
+        else speak("Voice input is not available. Please tap a language button.", Locale.US)
+    }
+
+    // ----- Fallback: the phone's own recogniser (English) -----
+    private fun listenPhone() {
+        if (stage == Stage.DONE) return
+        // A fresh recogniser every time is the most reliable
+        recognizer?.destroy()
+        val r = SpeechRecognizer.createSpeechRecognizer(this)
+        r.setRecognitionListener(recognitionListener)
+        recognizer = r
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.US.toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            // Wait longer for a slow answer before the service decides the person has finished
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+        }
+        listenStartedAt = SystemClock.elapsedRealtime()
+        try {
+            r.startListening(intent)
+        } catch (e: Exception) {
+            Log.e("NavSight", "startListening failed", e)
+            handleHeard(emptyList(), strict = false)
+        }
+    }
+
+    private val recognitionListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+
+        override fun onError(error: Int) {
+            val ms = SystemClock.elapsedRealtime() - listenStartedAt
+            Log.w("NavSight", "Phone speech error $error after $ms ms")
+            if (stage == Stage.DONE) return
+            // Technical failure (5 client, 8 busy, 11 disconnected) or it ended before the person could
+            // possibly answer: open the microphone again WITHOUT counting it as a failed try. No pop-up.
+            val noTimeToAnswer = ms < 1500
+            if ((error == 5 || error == 8 || error == 11 || noTimeToAnswer) && techRetries < 3) {
+                techRetries++
+                handler.postDelayed({ listenPhone() }, 800)
+                return
+            }
+            handleHeard(emptyList(), strict = false)   // real silence or no match: counts as a failed try
+        }
+
+        override fun onResults(results: Bundle?) {
+            handleHeard(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: emptyList(), strict = false)
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {}
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+    }
+
+    // Returns 1 or 2, or null if unclear. Works for Bangla and English text.
+    // strict = true : the texts come from different models hearing the same audio; if they disagree
+    //                 (one says 1, the other 2) the answer is unclear.
+    // strict = false: the texts are alternatives from the phone's recogniser; the first clear one wins.
+    private fun pick(heard: List<String>, a: Set<String>, b: Set<String>, strict: Boolean): Int? {
+        val choices = ArrayList<Int>()
+        for (h in heard) {
+            val words = BanglaText.words(h)
+            val hasA = BanglaText.hit(words, a)
+            val hasB = BanglaText.hit(words, b)
+            if (hasA && !hasB) choices.add(1)
+            else if (hasB && !hasA) choices.add(2)
+        }
+        if (choices.isEmpty()) return null
+        return if (strict) (if (choices.toSet().size == 1) choices[0] else null) else choices[0]
+    }
+
+    private fun handleHeard(heard: List<String>, strict: Boolean) {
+        Log.d("NavSight", "stage=$stage heard=$heard")
+        if (stage == Stage.DONE) return
+        if (showHeard && heard.isNotEmpty()) {
+            Toast.makeText(this, "Heard: ${heard.joinToString(" | ")}", Toast.LENGTH_SHORT).show()
+        }
+        when (stage) {
+            Stage.LANGUAGE -> {
+                val choice = pick(heard, oneWords + banglaWords, twoWords + englishWords, strict)
+                if (choice == null) {
+                    retryOrGiveUp { askLanguage("Sorry, I did not catch that. ") }
+                } else {
+                    isBangla = (choice == 1)
+                    tries = 0
+                    // The other language is not needed any more: free its memory
+                    val other = if (isBangla) Lang.ENGLISH else Lang.BANGLA
+                    voice.unload(other)
+                    ready.remove(other)
+                    askHelp()
+                }
+            }
+            Stage.HELP -> {
+                when (pick(heard, oneWords + readingWords, twoWords + navWords, strict)) {
+                    1 -> { tries = 0; startReading() }
+                    2 -> { tries = 0; beginNavigation() }
+                    else -> retryOrGiveUp {
+                        askHelp(if (isBangla) "দুঃখিত, বুঝতে পারিনি। " else "Sorry, I did not catch that. ")
+                    }
+                }
+            }
+            Stage.DONE -> {}
+        }
+    }
+
+    private fun retryOrGiveUp(again: () -> Unit) {
+        tries++
+        if (tries < 4) {
+            again()
+            return
+        }
+        val inBangla = (stage == Stage.HELP && isBangla)
+        stage = Stage.DONE
+        if (inBangla) speak("দুঃখিত, বুঝতে পারিনি। অনুগ্রহ করে বোতাম চাপুন।", bnLocale)
+        else speak("Sorry, I could not understand. Please tap a language button.", Locale.US)
+    }
+
+    // ---------- Reading assistance ----------
+    private fun startReading() {
+        stage = Stage.DONE
+        reading = true
+        voice.release()                      // the voice questions are finished: free the memory for OCR
+        val loc = if (isBangla) bnLocale else Locale.US
+        val msg = if (isBangla) "পড়ছি, অনুগ্রহ করে অপেক্ষা করুন" else "Reading, please wait"
+        speak(msg, loc) { readTestPage() }
+    }
+
+    // Reads the text in assets/ocr_test.jpg (later this will be a photo from the camera)
+    private fun readTestPage() {
+        thread(name = "reading") {
+            val engine = OcrEngine(applicationContext)
+            ocr = engine
+            var text = ""
+            try {
+                val photo = assets.open("ocr_test.jpg").use { BitmapFactory.decodeStream(it) }
+                // Use "ben+eng" for mixed Bangla + English text in ocr_test.jpg
+                val lang = "ben+eng"
+                if (engine.start(lang, "fast")) {
+                    val result = engine.recognize(OcrEngine.limitSize(photo))
+                    if (result != null) {
+                        text = result.text
+                        Log.d("NavSight", "Reading: $lang ${result.ms} ms, confidence ${result.confidence}")
+                        // Log the recognized text in chunks so long pages are not truncated in Logcat
+                        result.text.chunked(3000).forEach { Log.d("NavSight", "Reading text: $it") }
+                    }
+                }
+            } catch (e: Throwable) {
+                Log.e("NavSight", "Reading failed", e)
+            } finally {
+                engine.release()
+                ocr = null
+            }
+            runOnUiThread {
+                if (!reading) return@runOnUiThread
+                // the person stopped it while we were reading the page
+                if (text.isBlank()) {
+                    speak(
+                        if (isBangla) "কোনো লেখা পাওয়া যায়নি" else "I could not find any text",
+                        if (isBangla) bnLocale else Locale.US
+                    )
+                } else {
+                    readAloud(text)
+                }
+            }
+        }
+    }
+
+    // Speaks a long text one piece at a time, so speech starts quickly and can be stopped
+    private fun readAloud(text: String) {
+        val engine = tts ?: return
+        val loc = if (isBangla) bnLocale else Locale.US
+        val result = engine.setLanguage(loc)
+        if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+            Toast.makeText(this, "Voice not installed for $loc", Toast.LENGTH_LONG).show()
+            return
+        }
+        splitForSpeech(text).forEachIndexed { i, chunk ->
+            engine.speak(chunk, if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null, "read-$i")
+        }
+    }
+
+    // Cuts the text into pieces of about 300 letters, at sentence ends where possible.
+    // Single line breaks inside a paragraph become spaces, so the voice does not pause in the middle of a sentence.
+    private fun splitForSpeech(text: String, maxLen: Int = 300): List<String> {
+        val flat = text.replace("\r", "").replace(Regex("(?<!\n)\n(?!\n)"), " ")
+        val sentences = flat.split(Regex("(?<=[।.?!])\\s+|\n{2,}")).map { it.trim() }.filter { it.isNotEmpty() }
+        val chunks = ArrayList<String>()
+        var current = StringBuilder()
+        for (s in sentences) {
+            if (current.isNotEmpty() && current.length + s.length + 1 > maxLen) {
+                chunks.add(current.toString())
+                current = StringBuilder()
+            }
+            if (s.length > maxLen) {                  // a very long sentence: cut it at spaces
+                var rest = s
+                while (rest.length > maxLen) {
+                    val cut = rest.lastIndexOf(' ', maxLen).let { if (it <= 0) maxLen else it }
+                    chunks.add(rest.substring(0, cut).trim())
+                    rest = rest.substring(cut).trim()
+                }
+                if (rest.isNotEmpty()) current.append(rest)
+            } else {
+                if (current.isNotEmpty()) current.append(' ')
+                current.append(s)
+            }
+        }
+        if (current.isNotEmpty()) chunks.add(current.toString())
+        return chunks
+    }
+
+    // Stops active OCR recognition and clears queued/speaking TTS playback
+    private fun stopReading() {
+        reading = false
+        ocr?.cancel()
+        tts?.stop()
+    }
+
+    private fun beginNavigation() {
+        if (navStarted) return
+        navStarted = true
+        stage = Stage.DONE
+        val loc = if (isBangla) bnLocale else Locale.US
+        val msg = if (isBangla) "পথ খুঁজতে সাহায্য শুরু হচ্ছে" else "Starting navigation assistance"
+        speak(msg, loc) {
+            voice.release()          // the voice questions are finished: give the memory back to the detector
+            if (hasPermission(Manifest.permission.CAMERA)) startCamera()
+            else cameraPermission.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    // Backup for touch: stops reading if active; before navigation starts it picks the language and
+    // starts navigation; afterwards it just switches the alert language.
+    private fun chooseByButton(bangla: Boolean) {
+        if (reading) { stopReading(); return }      // NEW: a tap stops the reading
+        isBangla = bangla
+        if (!navStarted) {
+            stage = Stage.DONE
+            handler.removeCallbacksAndMessages(null)
+            recognizer?.cancel()
+            voice.stop()
+            beginNavigation()
+        } else {
+            speak(if (bangla) "সামনে দরজা আছে" else "Door ahead", if (bangla) bnLocale else Locale.US)
+        }
+    }
+
+    // ---------- Step counting and alerts ----------
+    private fun dirOf(d: Detection): Int {
+        val cx = (d.box.left + d.box.right) / 2
+        return when { cx < 0.33f -> 0; cx > 0.66f -> 2; else -> 1 }   // 0 left, 1 ahead, 2 right
+    }
+
+    // Horizontal distance (m) to a floor point seen at image height y (0 = top of frame, 1 = bottom).
+    private fun floorDistance(y: Float): Float? {
+        val phi = pitchRad + atan((y - 0.5f) / focalN)      // angle of that row below the horizon
+        if (phi < 0.05f) return null                         // at or above the horizon: not the floor
+        return camHeightM / tan(phi.coerceAtMost(1.5f))
+    }
+
+    // Steps to the object, or null if it cannot be estimated.
+    //  1. bottom of the object visible  -> where it touches the floor in the picture
+    //  2. bottom cut off, top visible   -> top edge + the known height of the object
+    //  3. both cut off                  -> nearest floor point the camera can see (about 3 steps)
+    private fun stepsTo(d: Detection): Int? {
+        val realH = realHeightM[d.label] ?: return null
+        val bottomVisible = d.box.bottom < 0.97f
+        val topVisible = d.box.top > 0.03f
+        var mode = "floor"
+        val metres: Float? = when {
+            bottomVisible -> floorDistance(d.box.bottom)
+            topVisible -> {
+                mode = "top"
+                val dh = camHeightM - realH
+                val t = tan(pitchRad + atan((d.box.top - 0.5f) / focalN))
+                val z = if (abs(dh) >= 0.3f && abs(t) > 0.05f) dh / t else -1f
+                if (z > 0.3f) z else { mode = "nearest"; floorDistance(1f) }
+            }
+            else -> { mode = "nearest"; floorDistance(1f) }
+        }
+        if (metres == null || metres > 25f) return null          // too far to trust
+        Log.d("NavSight", "dist ${d.label} mode=$mode pitch=${(pitchRad * 57.3f).toInt()}deg metres=$metres")
+        return maxOf(1, Math.round(metres / strideM))
+    }
+
+    private fun bnDigits(n: Int): String =
+        n.toString().map { '০' + (it - '0') }.joinToString("")
+
+    private fun describe(d: Detection, bangla: Boolean): String {
+        val dir = dirOf(d)
+        val steps = stepsTo(d)
+        return if (bangla) {
+            val where = listOf("বাম দিকে", "সামনে", "ডান দিকে")[dir]
+            val dist = when {
+                steps == null -> ""
+                else -> " ${bnDigits(steps)} পা দূরে"
+            }
+            "$where$dist ${bn[d.label]} আছে"
+        } else {
+            val where = listOf("to your left", "ahead", "to your right")[dir]
+            val name = en[d.label]
+            when {
+                steps == null -> "$name $where"
+                steps == 1 -> "$name 1 step $where"
+                else -> "$name $steps steps $where"
+            }
+        }
     }
 
     private fun maybeSpeak(dets: List<Detection>) {
         // one entry per (class, direction), most urgent first
         val picked = dets
+            .filter { it.label in en }       // never speak a class the app has no name for
             .sortedBy { priority.indexOf(it.label).let { i -> if (i < 0) 99 else i } }
             .distinctBy { "${it.label}-${dirOf(it)}" }
             .take(maxItems)
@@ -166,10 +643,12 @@ class MainActivity : AppCompatActivity() {
         lastAny = now
         lastSpoken[key] = now
 
-        val bangla = isBangla            // if you changed to isEnglish, write: val bangla = !isEnglish
+        val bangla = isBangla
         val text = picked.joinToString(", ") { describe(it, bangla) }
-        speak(text, if (bangla) Locale.forLanguageTag("bn-BD") else Locale.US)
+        speak(text, if (bangla) bnLocale else Locale.US)
     }
+
+    // ---------- Camera ----------
     private fun startCamera() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
@@ -213,7 +692,63 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    // ---------- Phone tilt (for the distance maths) ----------
+    override fun onResume() {
+        super.onResume()
+        val s = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
+            ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        if (s != null) sensorManager.registerListener(this, s, SensorManager.SENSOR_DELAY_GAME)
+        else Log.w("NavSight", "No gravity sensor: assuming the phone is held level")
+    }
+
+    override fun onPause() {
+        sensorManager.unregisterListener(this)
+        super.onPause()
+    }
+
+    override fun onSensorChanged(e: SensorEvent?) {
+        val v = e?.values ?: return
+        val g = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        if (g < 1f) return
+        val p = asin((v[2] / g).coerceIn(-1f, 1f))                  // camera tilt below the horizon
+        pitchRad = if (pitchReady) 0.9f * pitchRad + 0.1f * p else p   // smooth out hand shake
+        pitchReady = true
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    // ---------- TEMPORARY: OCR self-test (delete after testing) ----------
+    private val ocrSelfTest = false
+    private val ocrTestLang = "ben"          // "ben" for a Bangla page, "eng" for English, "ben+eng" for both
+    private val ocrTestQuality = "fast"      // "fast" or "best" (see Step 7)
+
+    private fun runOcrSelfTest() {
+        thread(name = "ocr-self-test") {
+            val engine = OcrEngine(applicationContext)
+            try {
+                val photo = assets.open("ocr_test.jpg").use { BitmapFactory.decodeStream(it) }
+                if (!engine.start(ocrTestLang, ocrTestQuality)) return@thread
+                val result = engine.recognize(OcrEngine.limitSize(photo))
+                if (result != null) {
+                    Log.d("NavSight", "OCR $ocrTestLang/$ocrTestQuality: ${result.ms} ms, confidence ${result.confidence}")
+                    result.text.chunked(3000).forEach { Log.d("NavSight", "OCR text: $it") }
+                    runOnUiThread {
+                        Toast.makeText(this, "OCR ${result.ms} ms, confidence ${result.confidence}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Throwable) {
+                Log.e("NavSight", "OCR self-test failed", e)
+            } finally {
+                engine.release()
+            }
+        }
+    }
+
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        recognizer?.destroy()
+        voice.release()
+        pending.clear()
         analysisExecutor.shutdown()
         detector.close()
         tts?.stop()

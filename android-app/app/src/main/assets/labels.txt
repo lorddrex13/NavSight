@@ -5,4 +5,4 @@ table
 bed
 cabinet
 floor_clutter
-Door (close)
+door (close)

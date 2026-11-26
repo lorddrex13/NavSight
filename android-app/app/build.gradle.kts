@@ -16,6 +16,10 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        //smaller APK and faster build
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
     }
 
     buildTypes {
@@ -33,6 +37,7 @@ android {
     // day2
     androidResources {
         noCompress += "tflite"
+        noCompress += "onnx"        // NEW: keeps the model loadable
     }
 }
 
@@ -52,4 +57,7 @@ dependencies {
     implementation("androidx.camera:camera-view:$cameraxVersion")
     // day2
     implementation("com.google.ai.edge.litert:litert:2.1.5")
+    implementation(files("libs/sherpa-onnx-1.13.7.aar"))
+    //read assistent
+    implementation("cz.adaptech.tesseract4android:tesseract4android-openmp:4.9.0")
 }
