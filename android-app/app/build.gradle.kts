@@ -60,4 +60,6 @@ dependencies {
     implementation(files("libs/sherpa-onnx-1.13.7.aar"))
     //read assistent
     implementation("cz.adaptech.tesseract4android:tesseract4android-openmp:4.9.0")
+    implementation("com.google.mlkit:language-id:17.0.6")   // checks the language of the OCR text
+    implementation("com.google.mlkit:text-recognition:16.0.1")   // reads English handwriting on the phone
 }

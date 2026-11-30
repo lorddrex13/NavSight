@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.Matrix
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -21,7 +21,12 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -34,7 +39,6 @@ import androidx.core.content.ContextCompat
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.asin
 import kotlin.math.atan
@@ -75,8 +79,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var navStarted = false
 
     // ---------- Reading mode state ----------
-    private var ocr: OcrEngine? = null
-    private var reading = false          // true from the moment reading starts
+    private var readingAssistant: ReadingAssistant? = null   // not null once reading mode has started
+
+    private val keepVoiceLoaded = true       // keep the voice-answer model in memory while reading (needed for "continue or finish?").
+                                             // If the phone runs out of memory, set false: it is then reloaded after reading.
+    private val bnSpeechRate = 0.85f         // Bangla is read a little slower so every word is clear (1.0 = normal)
 
     private val showHeard = true              // shows a small "Heard: ..." message while testing. Set to false for the final demo.
     private val listenDelayMs = 800L          // pause after a question ends, before the microphone opens
@@ -90,6 +97,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private val banglaWords = BanglaText.prep("bangla", "bengali", "bangali", "bangala", "বাংলা", "বাঙলা", "বাংলায়", "বাংলাতে", "বাঙালি")
     private val englishWords = BanglaText.prep("english", "inglish", "ইংরেজি", "ইংরেজী", "ইংরাজি", "ইংলিশ", "ইংরেজিতে", "ইংলিশে")
     private val readingWords = BanglaText.prep("reading", "read", "পড়া", "পড়ার", "পড়", "পড়তে", "পড়ে", "পরা", "পরার", "রিডিং", "রিড")
+    private val continueWords = BanglaText.prep("continue", "yes", "yeah", "one", "1", "first", "won", "resume", "next", "more", "again",
+        "১", "এক", "প্রথম", "ওয়ান", "চালিয়ে", "চালাও", "চালান", "হ্যাঁ", "হাঁ", "হ্যা", "জি", "আবার", "পরের", "পরবর্তী", "কন্টিনিউ", "ইয়েস")
+    private val finishWords = BanglaText.prep("finish", "stop", "end", "no", "two", "to", "too", "done", "quit", "second",
+        "২", "দুই", "দুটি", "শেষ", "থামো", "থামুন", "থামান", "বন্ধ", "না", "টু", "ফিনিশ", "দ্বিতীয়", "নো", "স্টপ")
     private val navWords = BanglaText.prep("navigation", "navigate", "path", "পথ", "পথে", "নেভিগেশন", "নেভিগেট", "খুঁজতে", "খুঁজে", "খুঁজি", "খোঁজা")
 
     // ---------- Detection alerts ----------
@@ -140,7 +151,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private val cameraPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) startCamera()
+            if (granted) {
+                val reader = readingAssistant
+                if (reader != null) reader.start() else startCamera()
+            }
         }
 
     private fun hasPermission(p: String) =
@@ -175,6 +189,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     val next = pending.remove(id) ?: return
                     runOnUiThread { next() }
                 }
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    Log.w("NavSight", "Voice error code $errorCode (utterance $utteranceId)")
+                    @Suppress("DEPRECATION") onError(utteranceId)
+                }
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
                     val id = utteranceId ?: return
@@ -198,9 +216,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         } else {
             permissionsLauncher.launch(missing.toTypedArray())
         }
-
-        // Launch-time OCR self-test stays disabled so it does not slow startup or voice model loading
-        if (ocrSelfTest) runOcrSelfTest()
     }
 
     // ---------- Speech output ----------
@@ -211,7 +226,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             Toast.makeText(this, "Speech is not ready yet", Toast.LENGTH_SHORT).show()
             return
         }
-        val result = engine.setLanguage(locale)
+        val result = setVoiceLanguage(engine, locale)
+        engine.setSpeechRate(if (locale.language == "bn") bnSpeechRate else 1.0f)
         if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
             Toast.makeText(this, "Voice not installed for $locale", Toast.LENGTH_LONG).show()
             onDone?.invoke()          // keep the flow moving even without a voice
@@ -221,6 +237,46 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (onDone != null) pending[id] = onDone
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
     }
+
+    // Some phones only have the Bangla (India) voice: use it when Bangla (Bangladesh) is missing
+    private fun setVoiceLanguage(engine: TextToSpeech, locale: Locale): Int {
+        var r = engine.setLanguage(locale)
+        if ((r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) && locale.language == "bn")
+            r = engine.setLanguage(Locale.forLanguageTag("bn-IN"))
+        return r
+    }
+
+    private fun voiceAvailable(locale: Locale): Boolean {
+        val engine = tts ?: return false
+        val options = if (locale.language == "bn") listOf(locale, Locale.forLanguageTag("bn-IN")) else listOf(locale)
+        return options.any { engine.isLanguageAvailable(it) >= TextToSpeech.LANG_AVAILABLE }
+    }
+
+    // ---------- Title bar for the choices (shows the same words that are spoken) ----------
+    private var optionBar: TextView? = null
+
+    private fun showOptions(text: String) {
+        try { showOptionsUnsafe(text) } catch (e: Throwable) { Log.e("NavSight", "Could not show the title bar", e) }
+    }
+
+    private fun showOptionsUnsafe(text: String) {
+        val bar = optionBar ?: TextView(this).apply {
+            val d = resources.displayMetrics.density
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xCC000000.toInt())
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setPadding((16 * d).toInt(), (56 * d).toInt(), (16 * d).toInt(), (16 * d).toInt())
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO   // the voice already says it
+            this@MainActivity.findViewById<ViewGroup>(android.R.id.content).addView(
+                this, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP)
+            )
+        }.also { optionBar = it }
+        bar.text = text
+        bar.visibility = View.VISIBLE
+    }
+
+    private fun hideOptions() { optionBar?.visibility = View.GONE }
 
     // ---------- Voice start-up flow ----------
     private fun tryStartOnboarding() {
@@ -238,6 +294,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         stage = Stage.LANGUAGE
         techRetries = 0
         waitMs = 0
+        showOptions("Preferred language / পছন্দের ভাষা\n1. Bangla (বাংলা)\n2. English (ইংরেজি)")
         val text = prefix + "Welcome User, what is your preferred language? 1. Bangla or 2. English."
         speak(text, Locale.US) { listenAfterPrompt() }
     }
@@ -248,9 +305,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         waitMs = 0
         val loc = if (isBangla) bnLocale else Locale.US
         val q = if (isBangla)
-            "আপনার কী ধরনের সাহায্য প্রয়োজন? ১. পড়ার ক্ষেত্রে সাহায্য অথবা ২. পথ খুঁজতে সাহায্য?"
+            "আপনার কী ধরনের সাহায্য প্রয়োজন? ১. পড়ার জন্য সাহায্য অথবা ২. পথ চলতে সাহায্য?"
         else
             "What help do you need? 1. Reading assistance or 2. Navigation assistance?"
+        showOptions(
+            if (isBangla) "আপনার কী ধরনের সাহায্য প্রয়োজন?\n১. পড়ার জন্য সাহায্য\n২. পথ চলতে সাহায্য"
+            else "What help do you need?\n1. Reading assistance\n2. Navigation assistance"
+        )
         speak(prefix + q, loc) { listenAfterPrompt() }
     }
 
@@ -436,109 +497,105 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         else speak("Sorry, I could not understand. Please tap a language button.", Locale.US)
     }
 
-    // ---------- Reading assistance ----------
+    // ---------- Reading assistance (live camera, see ReadingAssistant.kt) ----------
     private fun startReading() {
+        hideOptions()
         stage = Stage.DONE
-        reading = true
-        voice.release()                      // the voice questions are finished: free the memory for OCR
-        val loc = if (isBangla) bnLocale else Locale.US
-        val msg = if (isBangla) "পড়ছি, অনুগ্রহ করে অপেক্ষা করুন" else "Reading, please wait"
-        speak(msg, loc) { readTestPage() }
+        handler.removeCallbacksAndMessages(null)
+        if (!keepVoiceLoaded) { voice.release(); ready.clear() }   // free the memory for OCR
+        readingAssistant = ReadingAssistant(
+            activity = this,
+            previewView = previewView,
+            isBangla = { isBangla },
+            say = { text, locale, done -> speak(text, locale, done) },
+            hasVoice = { locale -> voiceAvailable(locale) },
+            stopSpeech = { pending.clear(); tts?.stop() },
+            listenChoice = { bangla, done -> listenForChoice(bangla, done) },
+            stopListening = { stopChoiceListening() },
+            onFinished = { onReadingFinished() }
+        )
+        if (hasPermission(Manifest.permission.CAMERA)) readingAssistant?.start()
+        else cameraPermission.launch(Manifest.permission.CAMERA)
     }
 
-    // Reads the text in assets/ocr_test.jpg (later this will be a photo from the camera)
-    private fun readTestPage() {
-        thread(name = "reading") {
-            val engine = OcrEngine(applicationContext)
-            ocr = engine
-            var text = ""
-            try {
-                val photo = assets.open("ocr_test.jpg").use { BitmapFactory.decodeStream(it) }
-                // Use "ben+eng" for mixed Bangla + English text in ocr_test.jpg
-                val lang = "ben+eng"
-                if (engine.start(lang, "fast")) {
-                    val result = engine.recognize(OcrEngine.limitSize(photo))
-                    if (result != null) {
-                        text = result.text
-                        Log.d("NavSight", "Reading: $lang ${result.ms} ms, confidence ${result.confidence}")
-                        // Log the recognized text in chunks so long pages are not truncated in Logcat
-                        result.text.chunked(3000).forEach { Log.d("NavSight", "Reading text: $it") }
-                    }
-                }
-            } catch (e: Throwable) {
-                Log.e("NavSight", "Reading failed", e)
-            } finally {
-                engine.release()
-                ocr = null
+    // ---------- After reading: "continue or finish?" ----------
+    // Listens for the answer with the offline model of the chosen language (phone recogniser as backup).
+    private fun listenForChoice(bangla: Boolean, onResult: (ReadChoice) -> Unit) {
+        val lang = if (bangla) Lang.BANGLA else Lang.ENGLISH
+        fun deliver(heard: List<String>, strict: Boolean) {
+            Log.d("NavSight", "choice heard=$heard")
+            if (showHeard && heard.isNotEmpty()) {
+                runOnUiThread { Toast.makeText(this, "Heard: ${heard.joinToString(" | ")}", Toast.LENGTH_SHORT).show() }
             }
-            runOnUiThread {
-                if (!reading) return@runOnUiThread
-                // the person stopped it while we were reading the page
-                if (text.isBlank()) {
-                    speak(
-                        if (isBangla) "কোনো লেখা পাওয়া যায়নি" else "I could not find any text",
-                        if (isBangla) bnLocale else Locale.US
-                    )
-                } else {
-                    readAloud(text)
-                }
+            val choice = when (pick(heard, continueWords, finishWords, strict)) {
+                1 -> ReadChoice.CONTINUE
+                2 -> ReadChoice.FINISH
+                else -> ReadChoice.NONE
             }
+            runOnUiThread { onResult(choice) }
         }
+        handler.postDelayed({
+            when {
+                lang in ready -> voice.listen(
+                    listOf(lang),
+                    onResult = { texts -> deliver(texts, true) },
+                    onFail = { deliver(emptyList(), true) }
+                )
+                phoneOk -> listenPhoneForChoice(bangla) { deliver(it, false) }
+                else -> runOnUiThread { onResult(ReadChoice.NONE) }
+            }
+        }, listenDelayMs)
     }
 
-    // Speaks a long text one piece at a time, so speech starts quickly and can be stopped
-    private fun readAloud(text: String) {
-        val engine = tts ?: return
-        val loc = if (isBangla) bnLocale else Locale.US
-        val result = engine.setLanguage(loc)
-        if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-            Toast.makeText(this, "Voice not installed for $loc", Toast.LENGTH_LONG).show()
-            return
+    private fun listenPhoneForChoice(bangla: Boolean, done: (List<String>) -> Unit) {
+        recognizer?.destroy()
+        val r = SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer = r
+        r.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onError(error: Int) { done(emptyList()) }
+            override fun onResults(results: Bundle?) {
+                done(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: emptyList())
+            }
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (bangla) "bn-BD" else Locale.US.toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
         }
-        splitForSpeech(text).forEachIndexed { i, chunk ->
-            engine.speak(chunk, if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null, "read-$i")
-        }
+        try { r.startListening(intent) } catch (e: Exception) { done(emptyList()) }
     }
 
-    // Cuts the text into pieces of about 300 letters, at sentence ends where possible.
-    // Single line breaks inside a paragraph become spaces, so the voice does not pause in the middle of a sentence.
-    private fun splitForSpeech(text: String, maxLen: Int = 300): List<String> {
-        val flat = text.replace("\r", "").replace(Regex("(?<!\n)\n(?!\n)"), " ")
-        val sentences = flat.split(Regex("(?<=[।.?!])\\s+|\n{2,}")).map { it.trim() }.filter { it.isNotEmpty() }
-        val chunks = ArrayList<String>()
-        var current = StringBuilder()
-        for (s in sentences) {
-            if (current.isNotEmpty() && current.length + s.length + 1 > maxLen) {
-                chunks.add(current.toString())
-                current = StringBuilder()
-            }
-            if (s.length > maxLen) {                  // a very long sentence: cut it at spaces
-                var rest = s
-                while (rest.length > maxLen) {
-                    val cut = rest.lastIndexOf(' ', maxLen).let { if (it <= 0) maxLen else it }
-                    chunks.add(rest.substring(0, cut).trim())
-                    rest = rest.substring(cut).trim()
-                }
-                if (rest.isNotEmpty()) current.append(rest)
-            } else {
-                if (current.isNotEmpty()) current.append(' ')
-                current.append(s)
-            }
-        }
-        if (current.isNotEmpty()) chunks.add(current.toString())
-        return chunks
+    private fun stopChoiceListening() {
+        handler.removeCallbacksAndMessages(null)
+        voice.stop()
+        recognizer?.cancel()
     }
 
-    // Stops active OCR recognition and clears queued/speaking TTS playback
-    private fun stopReading() {
-        reading = false
-        ocr?.cancel()
-        tts?.stop()
+    // The person chose "finish": go back to "What help do you need?"
+    private fun onReadingFinished() {
+        readingAssistant?.release()
+        readingAssistant = null
+        tries = 0
+        if (!keepVoiceLoaded) {
+            val lang = if (isBangla) Lang.BANGLA else Lang.ENGLISH
+            failed.remove(lang)
+            voice.load(listOf(lang)) { l, ok -> if (ok) ready.add(l) else failed.add(l) }
+        }
+        askHelp(if (isBangla) "পড়া শেষ হয়েছে। " else "Reading finished. ")
     }
 
     private fun beginNavigation() {
         if (navStarted) return
         navStarted = true
+        hideOptions()
         stage = Stage.DONE
         val loc = if (isBangla) bnLocale else Locale.US
         val msg = if (isBangla) "পথ খুঁজতে সাহায্য শুরু হচ্ছে" else "Starting navigation assistance"
@@ -549,10 +606,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    // Backup for touch: stops reading if active; before navigation starts it picks the language and
-    // starts navigation; afterwards it just switches the alert language.
+    // Backup for touch: in reading mode it changes the message language; before navigation starts it
+    // picks the language and starts navigation; afterwards it just switches the alert language.
     private fun chooseByButton(bangla: Boolean) {
-        if (reading) { stopReading(); return }      // NEW: a tap stops the reading
+        if (readingAssistant != null) {
+            isBangla = bangla
+            readingAssistant?.languageChanged()
+            return
+        }
         isBangla = bangla
         if (!navStarted) {
             stage = Stage.DONE
@@ -702,6 +763,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     override fun onPause() {
+        readingAssistant?.pause()
         sensorManager.unregisterListener(this)
         super.onPause()
     }
@@ -717,34 +779,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
-    // ---------- TEMPORARY: OCR self-test (delete after testing) ----------
-    private val ocrSelfTest = false
-    private val ocrTestLang = "ben"          // "ben" for a Bangla page, "eng" for English, "ben+eng" for both
-    private val ocrTestQuality = "fast"      // "fast" or "best" (see Step 7)
-
-    private fun runOcrSelfTest() {
-        thread(name = "ocr-self-test") {
-            val engine = OcrEngine(applicationContext)
-            try {
-                val photo = assets.open("ocr_test.jpg").use { BitmapFactory.decodeStream(it) }
-                if (!engine.start(ocrTestLang, ocrTestQuality)) return@thread
-                val result = engine.recognize(OcrEngine.limitSize(photo))
-                if (result != null) {
-                    Log.d("NavSight", "OCR $ocrTestLang/$ocrTestQuality: ${result.ms} ms, confidence ${result.confidence}")
-                    result.text.chunked(3000).forEach { Log.d("NavSight", "OCR text: $it") }
-                    runOnUiThread {
-                        Toast.makeText(this, "OCR ${result.ms} ms, confidence ${result.confidence}", Toast.LENGTH_LONG).show()
-                    }
-                }
-            } catch (e: Throwable) {
-                Log.e("NavSight", "OCR self-test failed", e)
-            } finally {
-                engine.release()
-            }
-        }
-    }
-
     override fun onDestroy() {
+        readingAssistant?.release()
         handler.removeCallbacksAndMessages(null)
         recognizer?.destroy()
         voice.release()
