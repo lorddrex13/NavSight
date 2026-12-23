@@ -4,23 +4,20 @@
     android:layout_height="match_parent"
     android:orientation="vertical">
 
-    <androidx.camera.view.PreviewView
-        android:id="@+id/previewView"
+    <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1" />
+        android:layout_weight="1">
 
-    <Button
-        android:id="@+id/btnBangla"
-        android:layout_width="match_parent"
-        android:layout_height="80dp"
-        android:text="বাংলা"
-        android:contentDescription="Speak in Bangla" />
+        <androidx.camera.view.PreviewView
+            android:id="@+id/previewView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
 
-    <Button
-        android:id="@+id/btnEnglish"
-        android:layout_width="match_parent"
-        android:layout_height="80dp"
-        android:text="English"
-        android:contentDescription="Speak in English" />
+        <com.nightowls.navsight.OverlayView
+            android:id="@+id/overlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:importantForAccessibility="no" />
+    </FrameLayout>
 </LinearLayout>
