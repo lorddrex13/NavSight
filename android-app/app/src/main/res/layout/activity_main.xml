@@ -20,18 +20,4 @@
             android:layout_height="match_parent"
             android:importantForAccessibility="no" />
     </FrameLayout>
-
-    <Button
-        android:id="@+id/btnBangla"
-        android:layout_width="match_parent"
-        android:layout_height="80dp"
-        android:text="বাংলা"
-        android:contentDescription="Speak in Bangla" />
-
-    <Button
-        android:id="@+id/btnEnglish"
-        android:layout_width="match_parent"
-        android:layout_height="80dp"
-        android:text="English"
-        android:contentDescription="Speak in English" />
 </LinearLayout>

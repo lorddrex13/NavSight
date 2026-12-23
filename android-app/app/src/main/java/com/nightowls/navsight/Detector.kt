@@ -1,7 +1,11 @@
 package com.nightowls.navsight
 // day 2
 import android.content.Context
-import android.graphics.*
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.util.Log
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream

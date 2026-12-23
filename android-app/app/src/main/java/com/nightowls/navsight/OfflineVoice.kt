@@ -87,10 +87,19 @@ class OfflineVoice(private val context: Context) {
 
     // ---------- Load the models, one after another, on a background thread ----------
     // onEach is called on the main thread for every model: (language, loaded successfully?)
-    fun load(langs: List<Lang>, onEach: (Lang, Boolean) -> Unit) {
+    private val loading = ConcurrentHashMap.newKeySet<Lang>()      // models being loaded right now
+
+    fun load(langs: List<Lang>, onEach: (Lang, Boolean) -> Unit) = ensure(langs, onEach)
+
+    // Loads the models that are not loaded yet. Safe to call at any time, also after release() or unload().
+    fun ensure(langs: List<Lang>, onEach: (Lang, Boolean) -> Unit) {
+        released = false
+        skipped.removeAll(langs.toSet())
+        for (lang in langs) if (recognizers.containsKey(lang)) main.post { onEach(lang, true) }
+        val todo = langs.filter { !recognizers.containsKey(it) && loading.add(it) }
+        if (todo.isEmpty()) return
         thread(name = "voice-model-load") {
-            for (lang in langs) {
-                if (released || lang in skipped) continue
+            for (lang in todo) {
                 val ok = try {
                     val rec = OnlineRecognizer(assetManager = context.assets, config = recognizerConfig(lang))
                     if (released || lang in skipped) {
@@ -104,6 +113,7 @@ class OfflineVoice(private val context: Context) {
                     Log.e(tag, "Could not load the $lang model", e)
                     false
                 }
+                loading.remove(lang)
                 main.post { onEach(lang, ok) }
             }
         }
@@ -215,7 +225,7 @@ class OfflineVoice(private val context: Context) {
     }
 }
 
-/**
+/*
  * Helpers to match what the person said against the expected answers. Works for Bangla and English.
  */
 object BanglaText {

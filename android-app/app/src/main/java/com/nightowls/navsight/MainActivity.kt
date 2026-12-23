@@ -5,12 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.graphics.Matrix
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -21,12 +21,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
-import android.widget.Button
-import android.widget.FrameLayout
-import android.widget.TextView
+import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -44,8 +39,6 @@ import kotlin.math.asin
 import kotlin.math.atan
 import kotlin.math.sqrt
 import kotlin.math.tan
-import android.media.AudioManager
-import android.view.KeyEvent
 
 class MainActivity : AppCompatActivity(), SensorEventListener {
 
@@ -88,12 +81,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var settledVolume = 0           // media volume when no volume key is being pressed
     private var pairVolume = 0              // volume before the first press of a possible double press
     private var navHints = 2                // how many times the shortcuts are announced
-
+    private var readHints = 3     // the "volume up twice to stop" hint is spoken this many times, then it is skipped
     // ---------- Reading mode state ----------
     private var readingAssistant: ReadingAssistant? = null   // not null once reading mode has started
 
     private val keepVoiceLoaded = true       // keep the voice-answer model in memory while reading (needed for "continue or finish?").
-                                             // If the phone runs out of memory, set false: it is then reloaded after reading.
+    // If the phone runs out of memory, set false: it is then reloaded after reading.
     private val bnSpeechRate = 0.85f         // Bangla is read a little slower so every word is clear (1.0 = normal)
 
     private val showHeard = false              // shows a small "Heard: ..." message while testing. Set to false for the final demo.
@@ -300,7 +293,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             "আপনার কী ধরনের সাহায্য প্রয়োজন? পড়ার জন্য, পথ চলতে, বা অ্যাপটি বন্ধ করতে?"
         else
             "What help do you need? Reading, Navigation, or Close the app?"
-                speak(prefix + q, loc) { listenAfterPrompt() }
+        speak(prefix + q, loc) { listenAfterPrompt() }
     }
 
     // Open the microphone a moment AFTER the question has finished, so the phone does not hear the end
@@ -491,6 +484,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         stage = Stage.DONE
         handler.removeCallbacksAndMessages(null)
         if (!keepVoiceLoaded) { voice.release(); ready.clear() }   // free the memory for OCR
+        settledVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC)   // the double-press code needs the normal volume
+        lastVolUpAt = 0L
+        lastVolDownAt = 0L
         readingAssistant = ReadingAssistant(
             activity = this,
             previewView = previewView,
@@ -500,7 +496,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             stopSpeech = { pending.clear(); tts?.stop() },
             listenChoice = { bangla, done -> listenForChoice(bangla, done) },
             stopListening = { stopChoiceListening() },
-            onFinished = { onReadingFinished() }
+            onFinished = { onReadingFinished() },
+            takeHint = { if (readHints > 0) { readHints--; true } else false }
         )
         if (hasPermission(Manifest.permission.CAMERA)) readingAssistant?.start()
         else cameraPermission.launch(Manifest.permission.CAMERA)
@@ -581,6 +578,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         askHelp(if (isBangla) "সহায়তার তালিকায় ফিরে যাচ্ছি। " else "Going back to the assistance menu. ")
     }
 
+    // Volume up twice while reading: stop at once and return to "What help do you need?"
+    private fun stopReading() {
+        handler.removeCallbacksAndMessages(null)
+        readingAssistant?.stopAndExit()      // stops voice, mic and camera, then calls onReadingFinished()
+    }
     private fun beginNavigation() {
         if (navStarted) return
         navStarted = true
@@ -786,26 +788,40 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
         }, ContextCompat.getMainExecutor(this))
     }
-    // During navigation only. A single press or a held key changes the volume as usual.
-    // Two quick presses of volume up = assistance menu. Two quick presses of volume down = switch language.
+    // ---------- Volume-key shortcuts (two quick presses of the same key) ----------
+    // A single press or a held key always changes the volume as usual.
+    //   Reading assistance : volume up twice   = stop reading, back to the assistance menu
+    //                        volume down twice = stop and scan/read the page again
+    //   Navigation         : volume up twice   = back to the assistance menu
+    //                        volume down twice = switch the alert language
+    // In the menu and the start-up questions the volume keys only change the volume.
+    private fun volumeUpShortcut() {                  // the same in both modes
+        if (readingAssistant != null) stopReading() else backToAssistanceMenu()
+    }
+
+    private fun volumeDownShortcut() {                // different in each mode
+        if (readingAssistant != null) readingAssistant?.readAgain()   // reading: try again
+        else chooseByButton(!isBangla)                                // navigation: switch language
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val isUp = keyCode == KeyEvent.KEYCODE_VOLUME_UP
         val isDown = keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
-        if (!navStarted || (!isUp && !isDown) || event == null) return super.onKeyDown(keyCode, event)
-
-        if (event.repeatCount > 0) {                     // key held down: normal volume change, never a double press
-            if (isUp) lastVolUpAt = 0L else lastVolDownAt = 0L
+        val inReading = readingAssistant != null
+        val inNavigation = navStarted && !inReading
+        if ((!inReading && !inNavigation) || (!isUp && !isDown) || event == null) {
             return super.onKeyDown(keyCode, event)
         }
+        if (event.repeatCount > 0) return super.onKeyDown(keyCode, event)   // key held down: volume only, never a shortcut
 
         val now = SystemClock.elapsedRealtime()
         val last = if (isUp) lastVolUpAt else lastVolDownAt
         if (now - last <= doublePressMs) {
-            // Second quick press: undo the small volume change of the first press, then do the shortcut
+            // Second quick press: undo the small volume change of the first press, then run the shortcut
             if (isUp) lastVolUpAt = 0L else lastVolDownAt = 0L
             try { audio.setStreamVolume(AudioManager.STREAM_MUSIC, pairVolume, 0) } catch (_: Exception) {}
             settledVolume = pairVolume
-            if (isUp) backToAssistanceMenu() else chooseByButton(!isBangla)
+            if (isUp) volumeUpShortcut() else volumeDownShortcut()
             return true                                  // this press must not change the volume
         }
 
@@ -817,7 +833,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     // After a volume key is released, remember the new "normal" volume
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (navStarted && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+        if ((navStarted || readingAssistant != null) &&
+            (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
             handler.postDelayed({ settledVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC) }, 250)
         }
         return super.onKeyUp(keyCode, event)
